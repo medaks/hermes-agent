@@ -605,31 +605,34 @@ def _speak_whole_file(text: str) -> None:
     if not tts_text:
         return
 
-    # Pre-chosen MP3 path so we can play MP3 even when text_to_speech_tool auto-converts to OGG
-    # for messaging platforms (afplay's OGG is flaky).
+    # Pre-chosen WAV path (custom, restored on the v0.23.5 layout): play_audio_file then takes the
+    # sounddevice path and the ALSA plug resamples the loopback's 16 kHz. MP3 forces the
+    # system-player fallback, which opens the loopback at the file's native rate, breaks the
+    # 16 kHz wake-word re-arm (paInvalidSampleRate) and attenuates the voice ~17x.
+    # The TTS tool aligns the extension with the provider's output_format.
     os.makedirs(os.path.join(tempfile.gettempdir(), "hermes_voice"), exist_ok=True)
-    mp3_path = os.path.join(tempfile.gettempdir(), "hermes_voice", f"tts_{time.strftime('%Y%m%d_%H%M%S')}.mp3")
-    _debug(f"speak_text: synthesizing {len(tts_text)} chars -> {mp3_path}")
-    raw_result = text_to_speech_tool(text=tts_text, output_path=mp3_path)
+    out_path = os.path.join(tempfile.gettempdir(), "hermes_voice", f"tts_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+    _debug(f"speak_text: synthesizing {len(tts_text)} chars -> {out_path}")
+    raw_result = text_to_speech_tool(text=tts_text, output_path=out_path)
     try:
         tts_result = json.loads(raw_result) if isinstance(raw_result, str) else {}
     except Exception:
         tts_result = {}
 
     # The tool result is authoritative — long-form output may be several files.
-    play_paths = tts_result.get("file_paths") or [tts_result.get("file_path") or mp3_path]
+    play_paths = tts_result.get("file_paths") or [tts_result.get("file_path") or out_path]
     played_any = False
     for play_path in play_paths if tts_result.get("success") else []:
         if os.path.isfile(play_path) and os.path.getsize(play_path) > 0:
             _debug(f"speak_text: playing {play_path} ({os.path.getsize(play_path)} bytes)")
             play_audio_file(play_path)
             played_any = True
-    for path in set(play_paths + [mp3_path, mp3_path.rsplit(".", 1)[0] + ".ogg"]):
+    for path in set(play_paths + [out_path, out_path.rsplit(".", 1)[0] + ".ogg"]):
         if os.path.isfile(path):
             with contextlib.suppress(OSError):
                 os.unlink(path)
     if not played_any:
-        _debug(f"speak_text: TTS tool produced no audio at {mp3_path}")
+        _debug(f"speak_text: TTS tool produced no audio at {out_path}")
 
 
 def speak_text(text: str, stop_event: Optional[threading.Event] = None) -> None:
