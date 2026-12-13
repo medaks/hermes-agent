@@ -66,6 +66,74 @@ def test_a_compression_queued_behind_a_commit_does_not_summarize_stale_history(
     assert len(summaries) == 1 and "FIRST SUMMARY" in str(summaries[0])
 
 
+def test_a_live_turn_adopts_the_compacted_transcript_after_a_concurrent_commit(tmp_path, monkeypatch):
+    """The turn that owned the session keeps running after another holder (gateway hygiene)
+    committed an in-place compaction past its turn-hold. Its held rows are then stale; it must
+    adopt the durable transcript plus its own un-persisted tail instead of aborting every later
+    compression as ``snapshot_stale`` (the runaway path that reached the provider window)."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    store = storage_handle(tmp_path)
+    sid = "live-turn-adopts-commit"
+    seed_session(store, sid, "telegram", model="test/model")
+    seed_messages(store, sid, *(
+        {"role": role, "content": f"{role} message {i} {FILLER}"}
+        for i in range(10) for role in ("user", "assistant")))
+    winner = _agent(store, sid)
+    live = _agent(store, sid)
+    stale = _loaded(store, sid)
+    live._persist_user_message_idx = max(i for i, m in enumerate(stale) if m.get("role") == "user")
+    try:
+        with patch.object(winner.context_compressor, "_generate_summary", return_value="FIRST SUMMARY"):
+            winner._compress_context(_loaded(store, sid), "sys", approx_tokens=80_000, trigger="pre_api")
+        # A concurrent row above the commit watermark (the live turn's own user message) and the
+        # turn's tool exchange that has not been flushed to the store yet.
+        seed_messages(store, sid, {"role": "user", "content": "live turn question"})
+        stale.append(_loaded(store, sid)[-1])
+        stale.extend([
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_live", "type": "function",
+                "function": {"name": "terminal", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_live", "name": "terminal", "content": "live tool output"},
+        ])
+        with patch.object(live.context_compressor, "_generate_summary", return_value="SECOND SUMMARY") as summary:
+            returned, _ = live._compress_context(stale, "sys", approx_tokens=80_000, trigger="pre_api")
+    finally:
+        winner.close()
+        live.close()
+
+    summaries = [row["content"] for row in transcript_rows(store, sid) if row.get("_compressed_summary")]
+    assert summary.call_count == 1
+    assert len(summaries) == 1 and "SECOND SUMMARY" in str(summaries[0])
+    assert returned is not stale
+    assert any("live tool output" in str(row.get("content")) for row in transcript_rows(store, sid))
+
+
+def test_a_queued_contender_without_a_turn_still_aborts(tmp_path, monkeypatch):
+    """A holder that never entered a turn (no persist anchor) is not a live turn: it keeps the
+    #134239 abort so it cannot publish a second summary of the pre-commit history."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    store = storage_handle(tmp_path)
+    sid = "queued-contender-aborts"
+    seed_session(store, sid, "telegram", model="test/model")
+    seed_messages(store, sid, *(
+        {"role": role, "content": f"{role} message {i} {FILLER}"}
+        for i in range(10) for role in ("user", "assistant")))
+    winner, loser = _agent(store, sid), _agent(store, sid)
+    stale = _loaded(store, sid)
+    try:
+        with patch.object(winner.context_compressor, "_generate_summary", return_value="FIRST SUMMARY"):
+            winner._compress_context(_loaded(store, sid), "sys", approx_tokens=80_000, trigger="pre_api")
+        with patch.object(loser.context_compressor, "_generate_summary", return_value="SECOND SUMMARY") as summary:
+            returned, _ = loser._compress_context(stale, "sys", approx_tokens=80_000, trigger="post_tool")
+    finally:
+        winner.close()
+        loser.close()
+
+    assert summary.call_count == 0
+    assert returned is stale
+
+
 def test_a_failed_staleness_read_skips_the_cycle_and_frees_the_lock(tmp_path, monkeypatch):
     """A store read that fails proves nothing: no summary is written from an unchecked history, and
     the compression lock is released at once, so the next attempt runs instead of waiting it out."""

@@ -780,6 +780,24 @@ def _join_tier(parts: list[Optional[str]]) -> str:
     return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
 
+def memory_index_block() -> Optional[str]:
+    """Render the active profile's memory index, or None when it has no index file.
+
+    Resolved through ``get_hermes_home()`` -- the context-local profile boundary --
+    never through ``~``, which names the OS account's home for every profile.
+    """
+    from hermes_constants import get_hermes_home
+
+    index_path = get_hermes_home() / "memory_index.md"
+    if not index_path.is_file():
+        return None
+    try:
+        content = index_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        content = "Consult appropriate memories before engaging in that domain."
+    return f"Memory index, found on {index_path}\n\n{content}"
+
+
 def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) -> dict[str, str]:
     """Assemble the system prompt as three ordered cache tiers: ``stable`` (identity,
     guidance and the coding brief), ``context`` (caller ``system_message``, project
@@ -832,29 +850,13 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     volatile_parts: list[str] = [skills_prompt, *_memory_parts(agent)]
     # MEMORY.md and USER.md are NOT injected via the built-in store (disabled —
     # the agent consults on-disk memory files via read_file). Instead the
-    # memory index reference below points the agent at the richer per-domain
-    # memory files on disk. The file path is stable across sessions
-    # (cache-friendly); contents are read at session start so editing the .md
-    # instantly updates the system prompt without code changes.
-    import os as _os
-    _mem_index_path = _os.path.expanduser(
-        "~/.hermes/projects/2026-05-21-memory-update/memory_index.md"
-    )
-    if _os.path.isfile(_mem_index_path):
-        try:
-            with open(_mem_index_path, "r", encoding="utf-8") as _f:
-                _mem_index_content = _f.read().strip()
-            volatile_parts.append(
-                "Memory index, found on "
-                "/home/o/.hermes/projects/2026-05-21-memory-update/memory_index.md\n\n"
-                + _mem_index_content
-            )
-        except Exception:
-            volatile_parts.append(
-                "Memory index, found on "
-                "/home/o/.hermes/projects/2026-05-21-memory-update/memory_index.md\n\n"
-                "Consult appropriate memories before engaging in that domain."
-            )
+    # per-profile memory index below points the agent at the richer per-domain
+    # memory files on disk. The path resolves through the active profile's
+    # Hermes home, so each profile reads only its own index; contents are read
+    # at session start, so editing the .md updates the prompt without a restart.
+    _mem_index_block = memory_index_block()
+    if _mem_index_block:
+        volatile_parts.append(_mem_index_block)
     # Plugin sections are confined to one coarse anchor in the volatile tail so
     # a resumed process can reconstruct the stable prefix without re-running plugins.
     volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))

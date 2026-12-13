@@ -2797,6 +2797,83 @@ def _adopt_grown_durable_parent(agent: Any, lease: _CompressionLease, messages: 
     return durable_parent
 
 
+def _adopt_compacted_transcript_for_live_turn(
+    agent: Any, lease: _CompressionLease, messages: list,
+) -> Optional[list]:
+    """A live turn that outlived a compaction committed under it (gateway hygiene crossing its
+    turn-hold) still holds rows the commit archived. Reload the durable active transcript and
+    re-append this turn's unpersisted tail, so later compression summarizes the live history
+    instead of aborting every pass as ``snapshot_stale`` — an abort that lets a runaway tool loop
+    reach the provider's hard window with no compression left.
+
+    Only called for an agent inside a turn (``_persist_user_message_idx`` anchored): a queued
+    contender that merely loaded before the winner committed keeps the #134239 abort path.
+    """
+    if lease.db is None or not lease.sid:
+        return None
+    _load: Any = None
+    if lease.store is not None:
+        from persistence.conversation.messages import ConversationRequest
+
+        def _load_fn(_db: Any, sid: str, include_row_ids: bool = False, **_: Any) -> list[dict[str, Any]]:
+            # repair_alternation is what keeps the ``_compressed_summary`` marker on the replay
+            # projection (the store drops it otherwise), so the compaction is recognizable.
+            return [m.as_openai_message() for m in lease.store.messages.read_conversation(
+                sid, ConversationRequest(include_row_ids=include_row_ids, repair_alternation=True))]
+
+        _load = _load_fn
+    else:
+        _load = getattr(type(lease.db), "get_messages_as_conversation", None)
+        if not callable(_load):
+            return None
+    try:
+        durable = _load(lease.db, lease.sid, include_row_ids=True, repair_alternation=True)
+    except TypeError:
+        durable = _load(lease.db, lease.sid)
+    except Exception as exc:
+        logger.warning(
+            "compression: could not reload the compacted transcript for live session=%s (%s); "
+            "skipping adoption", lease.sid, error_type_name(exc),
+        )
+        return None
+    if not isinstance(durable, list) or not any(
+        isinstance(m, dict) and m.get("_compressed_summary") for m in durable
+    ):
+        return None
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    durable_uids = {
+        m.get("message_uid") for m in durable
+        if isinstance(m, dict) and isinstance(m.get("message_uid"), str) and m["message_uid"]
+    }
+    # Only a contiguous UNPERSISTED suffix may follow the durable tip. Persisted rows (marker or
+    # uid already in the durable set) prove the rest of the held list predates the commit.
+    tail_start = len(messages)
+    while tail_start > 0:
+        msg = messages[tail_start - 1]
+        if not isinstance(msg, dict) or msg.get(_DB_PERSISTED_MARKER) or msg.get("message_uid") in durable_uids:
+            break
+        tail_start -= 1
+    row_ids = [rid for m in durable if isinstance(rid := m.get("_row_id"), int)]
+    adopted = [dict(m) for m in durable]
+    for _message in adopted:
+        _message.pop("_row_id", None)
+    adopted.extend(dict(m) for m in messages[tail_start:])
+    if lease.watermark is not None and row_ids:
+        lease.watermark = max(lease.watermark, *row_ids)
+    # The turn's persist anchor moves to the start of the un-persisted tail (or past the adopted
+    # transcript when the flush had already carried every row).
+    agent._persist_user_message_idx = len(durable) if tail_start < len(messages) else len(adopted)
+    messages[:] = adopted
+    _session_messages = getattr(agent, "_session_messages", None)
+    if isinstance(_session_messages, list) and _session_messages is not messages:
+        _session_messages[:] = adopted
+    logger.warning(
+        "compression: live session=%s adopted the compacted transcript (%d durable + %d un-persisted tail) "
+        "after a concurrent in-place commit", lease.sid, len(durable), len(adopted) - len(durable),
+    )
+    return messages
+
+
 def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required: bool) -> str:
     """Provider ``on_pre_compress()`` insights to surface in the summary ("" if none).
     Raw messages stay the API v1 provider contract; normalized evidence goes only to API v2+ checkpoint
@@ -4024,8 +4101,18 @@ def compress_context(
     _adopted = current and _adopt_if_parent_rotated(agent, lease, messages, system_message, attempt=attempt, approx_tokens=approx_tokens)
     if _adopted:
         return _adopted
-    if not current or (in_place and held_history_predates_commit(
-            lease.sid, messages, verbatim_tail, persistence=lease.store)):
+    _held_history_stale = in_place and held_history_predates_commit(
+        lease.sid, messages, verbatim_tail, persistence=lease.store)
+    if current and _held_history_stale and isinstance(
+            getattr(agent, "_persist_user_message_idx", None), int):
+        # The live turn kept running after another holder (gateway hygiene) committed an in-place
+        # compaction past its turn-hold. Adopt that transcript instead of aborting every later
+        # pass as snapshot_stale — otherwise the turn grows unchecked to the provider's window.
+        _refreshed = _adopt_compacted_transcript_for_live_turn(agent, lease, messages)
+        if _refreshed is not None:
+            messages = _refreshed
+            _held_history_stale = False
+    if not current or _held_history_stale:
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "snapshot_stale", attempt.seed)
         lease.release()
         return messages, _existing_system_prompt(agent, system_message)
