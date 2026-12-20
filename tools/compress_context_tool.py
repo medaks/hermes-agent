@@ -45,7 +45,7 @@ COMPRESS_CONTEXT_SCHEMA = {
 def compress_context_tool(
     *,
     agent: Any,
-    messages: Optional[List[Dict[str, Any]]],
+    messages: Optional[list[dict[str, Any]]],
     task_id: str,
     focus_topic: Optional[str] = None,
     force: bool = False,
@@ -181,7 +181,7 @@ def compress_context_tool(
         ),
         pre_messages=pre_count,
         post_messages=post_count,
-        removed_messages=removed if removed > 0 else 0,
+        removed_messages=max(0, removed),
         approx_tokens_before=approx_tokens_before,
         approx_tokens_after=approx_tokens_after,
         compression_count=getattr(compressor, "compression_count", 0),

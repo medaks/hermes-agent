@@ -104,7 +104,9 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.focus_pane_tool",
     "tools.image_generation_tool",
     "tools.kanban_tools",
-    "tools.memory_tool",
+    # "tools.memory_tool",  # standing ruling #1: the memory tool stays unregistered
+    # (file-based memory only), so it is not a discovery module. Import sites that
+    # need MEMORY_SCHEMA/check_memory_requirements still import it directly.
     "tools.preview_tool",
     "tools.process_manage_tool",
     "tools.project_tools",
